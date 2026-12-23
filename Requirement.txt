@@ -1,0 +1,2 @@
+pyTelegramBotAPI
+psycop2-binary
