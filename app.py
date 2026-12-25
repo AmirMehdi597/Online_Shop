@@ -1,727 +1,587 @@
-import telebot
-from telebot import types
-import psycopg2
-from psycopg2 import Error
-from datetime import datetime, timedelta
 import os
 from functools import wraps
 
+import psycopg2
+from psycopg2 import Error
+import telebot
+from telebot import types
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+DB_URI = os.getenv("DB_URI")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-DB_URI = os.environ.get("DB_URI")
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME")  
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")  
+if not BOT_TOKEN:
+    raise RuntimeError("متغیر BOT_TOKEN تنظیم نشده است.")
+if not DB_URI:
+    raise RuntimeError("متغیر DB_URI تنظیم نشده است.")
 
 bot = telebot.TeleBot(BOT_TOKEN)
+admin_sessions = set()
 
-# دیکشنری برای ذخیره وضعیت لاگین کاربران
-user_sessions = {}
-
-def check_login(chat_id):
-    """بررسی آیا کاربر لاگین کرده است"""
-    return user_sessions.get(chat_id, False)
-
-def login_required(func):
-    """دکوراتور برای بررسی لاگین"""
-    @wraps(func)
-    def wrapper(message, *args, **kwargs):
-        if not check_login(message.chat.id):
-            bot.send_message(message.chat.id, "لطفاً ابتدا وارد سیستم شوید.")
-            ask_for_username(message)
-            return
-        return func(message, *args, **kwargs)
-    return wrapper
 
 def get_db_connection():
     try:
-        connection = psycopg2.connect(DB_URI)
-        return connection
-    except Error as e:
-        print(f"خطا در اتصال به پایگاه داده: {e}")
+        return psycopg2.connect(DB_URI)
+    except Error as error:
+        print(f"خطا در اتصال به پایگاه داده: {error}")
         return None
+
 
 def create_tables():
     conn = get_db_connection()
     if conn is None:
         return
+
     try:
-        cur = conn.cursor()
-        
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS members (
-                id SERIAL PRIMARY KEY,
-                full_name VARCHAR NOT NULL,
-                phone VARCHAR,
-                email VARCHAR,
-                address TEXT,
-                join_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                is_active BOOLEAN DEFAULT TRUE
-            );
-        """)
-        
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS books (
-                id SERIAL PRIMARY KEY,
-                title VARCHAR NOT NULL,
-                author VARCHAR NOT NULL,
-                isbn VARCHAR UNIQUE,
-                publication_year INTEGER,
-                total_copies INTEGER DEFAULT 1,
-                available_copies INTEGER DEFAULT 1,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
-        
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS borrowings (
-                id SERIAL PRIMARY KEY,
-                book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
-                member_id INTEGER REFERENCES members(id) ON DELETE CASCADE,
-                borrow_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                due_date TIMESTAMP NOT NULL,
-                return_date TIMESTAMP,
-                is_returned BOOLEAN DEFAULT FALSE
-            );
-        """)
-        
-        conn.commit()
-        print("جداول با موفقیت ایجاد یا بررسی شدند.")
-        cur.close()
-    except Error as e:
-        print(f"خطا در ایجاد جداول: {e}")
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        id SERIAL PRIMARY KEY,
+                        telegram_id BIGINT UNIQUE NOT NULL,
+                        full_name VARCHAR(150) NOT NULL,
+                        phone VARCHAR(30),
+                        email VARCHAR(150),
+                        address TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        is_active BOOLEAN DEFAULT TRUE
+                    )
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS products (
+                        id SERIAL PRIMARY KEY,
+                        name VARCHAR(150) NOT NULL,
+                        description TEXT,
+                        price NUMERIC(12, 2) NOT NULL CHECK (price >= 0),
+                        stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
+                        is_active BOOLEAN DEFAULT TRUE,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS orders (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER NOT NULL REFERENCES users(id),
+                        order_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        status VARCHAR(20) NOT NULL DEFAULT 'ثبت شده'
+                            CHECK (status IN ('ثبت شده', 'در حال پردازش', 'ارسال شده', 'تحویل شده', 'لغو شده')),
+                        total_amount NUMERIC(14, 2) NOT NULL DEFAULT 0
+                            CHECK (total_amount >= 0)
+                    )
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS order_items (
+                        id SERIAL PRIMARY KEY,
+                        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                        product_id INTEGER NOT NULL REFERENCES products(id),
+                        quantity INTEGER NOT NULL CHECK (quantity > 0),
+                        unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0)
+                    )
+                """)
+        print("جداول فروشگاه با موفقیت ایجاد یا بررسی شدند.")
+    except Error as error:
+        print(f"خطا در ایجاد جداول: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-def login_menu():
-    """منوی لاگین"""
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=1)
-    btn = types.KeyboardButton('ورود به سیستم')
-    markup.add(btn)
-    return markup
 
-def main_menu():
+def is_admin(chat_id):
+    return chat_id in admin_sessions
+
+
+def admin_required(func):
+    @wraps(func)
+    def wrapper(message, *args, **kwargs):
+        if not is_admin(message.chat.id):
+            bot.send_message(message.chat.id, "این بخش مخصوص مدیر فروشگاه است.")
+            return
+        return func(message, *args, **kwargs)
+    return wrapper
+
+
+def get_user(telegram_id):
+    conn = get_db_connection()
+    if conn is None:
+        return None
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, full_name FROM users WHERE telegram_id = %s AND is_active = TRUE",
+                    (telegram_id,)
+                )
+                return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def customer_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    btn1 = types.KeyboardButton('نمایش کتاب‌ها')
-    btn2 = types.KeyboardButton('نمایش اعضا')
-    btn3 = types.KeyboardButton('اضافه کردن کتاب')
-    btn4 = types.KeyboardButton('اضافه کردن عضو')
-    btn5 = types.KeyboardButton('امانت دادن کتاب')
-    btn6 = types.KeyboardButton('پس گرفتن کتاب')
-    btn7 = types.KeyboardButton('جستجوی کتاب')
-    btn8 = types.KeyboardButton('وضعیت کتاب‌های امانت‌رفته')
-    btn9 = types.KeyboardButton('خروج از سیستم')
-    markup.add(btn1, btn2, btn3, btn4, btn5, btn6, btn7, btn8, btn9)
+    markup.add(
+        types.KeyboardButton("نمایش کالاها"),
+        types.KeyboardButton("ثبت سفارش"),
+        types.KeyboardButton("سفارش‌های من"),
+        types.KeyboardButton("ورود مدیر")
+    )
     return markup
 
-def search_menu():
+
+def admin_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    btn1 = types.KeyboardButton('جستجو با عنوان')
-    btn2 = types.KeyboardButton('جستجو با نویسنده')
-    btn3 = types.KeyboardButton('بازگشت به منوی اصلی')
-    markup.add(btn1, btn2, btn3)
+    markup.add(
+        types.KeyboardButton("نمایش کالاها"),
+        types.KeyboardButton("افزودن کالا"),
+        types.KeyboardButton("نمایش کاربران"),
+        types.KeyboardButton("نمایش سفارش‌ها"),
+        types.KeyboardButton("تغییر وضعیت سفارش"),
+        types.KeyboardButton("خروج مدیر")
+    )
     return markup
 
-@bot.message_handler(commands=['start', 'login'])
-def start_command(message):
-    """شروع ربات و درخواست لاگین"""
-    chat_id = message.chat.id
-    
-    # اگر کاربر قبلاً لاگین کرده، به منوی اصلی برو
-    if check_login(chat_id):
-        send_welcome(message)
+
+@bot.message_handler(commands=["start"])
+def start(message):
+    user = get_user(message.from_user.id)
+    if user:
+        bot.send_message(
+            message.chat.id,
+            f"سلام {user[1]}، به فروشگاه خوش آمدید.",
+            reply_markup=customer_menu()
+        )
         return
-    
-    welcome_text = """
-به سیستم مدیریت کتابخانه خوش آمدید!
-لطفاً برای ادامه وارد سیستم شوید.
-برای ورود دکمه زیر را فشار دهید:
-"""
-    bot.send_message(chat_id, welcome_text, reply_markup=login_menu())
 
-@bot.message_handler(func=lambda message: message.text == 'ورود به سیستم')
-def ask_for_username(message):
-    """درخواست نام کاربری"""
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "نام کاربری را وارد کنید:", reply_markup=types.ReplyKeyboardRemove())
-    bot.register_next_step_handler(msg, process_username)
+    msg = bot.send_message(
+        message.chat.id,
+        "به فروشگاه خوش آمدید.\nبرای ساخت حساب، نام و نام خانوادگی خود را وارد کنید:"
+    )
+    bot.register_next_step_handler(msg, register_user)
 
-def process_username(message):
-    """پردازش نام کاربری و درخواست رمز عبور"""
-    chat_id = message.chat.id
-    username = message.text.strip()
-    
-    # ذخیره نام کاربری موقت در session
-    if 'temp_data' not in user_sessions:
-        user_sessions['temp_data'] = {}
-    user_sessions['temp_data'][chat_id] = {'username': username}
-    
-    msg = bot.send_message(chat_id, "رمز عبور را وارد کنید:")
-    bot.register_next_step_handler(msg, process_password, username)
 
-def process_password(message, username):
-    """بررسی نام کاربری و رمز عبور"""
-    chat_id = message.chat.id
-    password = message.text.strip()
-    
-    # بررسی اعتبار نام کاربری و رمز عبور
+def register_user(message):
+    full_name = (message.text or "").strip()
+    if len(full_name) < 2:
+        msg = bot.send_message(message.chat.id, "نام معتبر نیست. لطفاً دوباره نام کامل را وارد کنید:")
+        bot.register_next_step_handler(msg, register_user)
+        return
+
+    conn = get_db_connection()
+    if conn is None:
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
+        return
+
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO users (telegram_id, full_name)
+                    VALUES (%s, %s)
+                    ON CONFLICT (telegram_id)
+                    DO UPDATE SET full_name = EXCLUDED.full_name, is_active = TRUE
+                    RETURNING id
+                    """,
+                    (message.from_user.id, full_name)
+                )
+        bot.send_message(
+            message.chat.id,
+            "حساب شما با موفقیت ساخته شد.",
+            reply_markup=customer_menu()
+        )
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در ثبت کاربر: {error}")
+    finally:
+        conn.close()
+
+
+@bot.message_handler(func=lambda message: message.text == "ورود مدیر")
+def admin_login_start(message):
+    msg = bot.send_message(message.chat.id, "نام کاربری مدیر را وارد کنید:")
+    bot.register_next_step_handler(msg, admin_login_username)
+
+
+def admin_login_username(message):
+    username = (message.text or "").strip()
+    msg = bot.send_message(message.chat.id, "رمز عبور مدیر را وارد کنید:")
+    bot.register_next_step_handler(msg, admin_login_password, username)
+
+
+def admin_login_password(message, username):
+    password = (message.text or "").strip()
     if username == ADMIN_USERNAME and password == ADMIN_PASSWORD:
-        user_sessions[chat_id] = True
-        bot.send_message(chat_id, " ورود موفقیت‌آمیز بود!")
-        send_welcome(message)
+        admin_sessions.add(message.chat.id)
+        bot.send_message(message.chat.id, "ورود مدیر موفقیت‌آمیز بود.", reply_markup=admin_menu())
     else:
-        bot.send_message(chat_id, " نام کاربری یا رمز عبور اشتباه است.")
-        ask_for_username(message)
+        bot.send_message(message.chat.id, "نام کاربری یا رمز عبور اشتباه است.", reply_markup=customer_menu())
 
-@bot.message_handler(func=lambda message: message.text == 'خروج از سیستم')
-@login_required
-def logout_command(message):
-    """خروج از سیستم"""
-    chat_id = message.chat.id
-    if chat_id in user_sessions:
-        del user_sessions[chat_id]
-    
-    # پاک کردن داده‌های موقت
-    if 'temp_data' in user_sessions and chat_id in user_sessions['temp_data']:
-        del user_sessions['temp_data'][chat_id]
-    
-    bot.send_message(chat_id, " با موفقیت از سیستم خارج شدید.", reply_markup=login_menu())
 
-@bot.message_handler(commands=['menu', 'help'])
-@login_required
-def send_welcome(message):
-    chat_id = message.chat.id
-    welcome_text = """
- سیستم مدیریت کتابخانه
-لطفاً یکی از گزینه‌های زیر را انتخاب کنید:
-"""
-    bot.send_message(chat_id, welcome_text, reply_markup=main_menu())
+@bot.message_handler(func=lambda message: message.text == "خروج مدیر")
+@admin_required
+def admin_logout(message):
+    admin_sessions.discard(message.chat.id)
+    bot.send_message(message.chat.id, "از حساب مدیر خارج شدید.", reply_markup=customer_menu())
 
-@bot.message_handler(func=lambda message: message.text == 'نمایش کتاب‌ها')
-@login_required
-def show_books(message):
+
+@bot.message_handler(func=lambda message: message.text == "نمایش کالاها")
+def show_products(message):
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(message.chat.id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
     try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT id, title, author, available_copies, total_copies 
-            FROM books 
-            ORDER BY title
-        """)
-        books = cur.fetchall()
-        
-        if not books:
-            bot.send_message(message.chat.id, "هیچ کتابی در کتابخانه ثبت نشده است.")
-            return
-        
-        response = "لیست کتاب‌ها:\n\n"
-        for book in books:
-            status = "موجود" if book[3] > 0 else "امانت"
-            response += f"{book[1]}\n"
-            response += f"نویسنده: {book[2]}\n"
-            response += f"موجودی: {book[3]}/{book[4]} - {status}\n"
-            response += f"کد کتاب: {book[0]}\n"
-            response += "-" * 30 + "\n"
-        
-        bot.send_message(message.chat.id, response, parse_mode='Markdown')
-        cur.close()
-    except Error as e:
-        bot.send_message(message.chat.id, f"خطا در دریافت اطلاعات: {e}")
-    finally:
-        if conn:
-            conn.close()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, name, description, price, stock
+                FROM products
+                WHERE is_active = TRUE
+                ORDER BY id
+                """
+            )
+            rows = cur.fetchall()
 
-@bot.message_handler(func=lambda message: message.text == 'نمایش اعضا')
-@login_required
-def show_members(message):
+        if not rows:
+            bot.send_message(message.chat.id, "هنوز کالایی ثبت نشده است.")
+            return
+
+        lines = ["فهرست کالاها:"]
+        for product_id, name, description, price, stock in rows:
+            lines.append(
+                f"\nکد: {product_id}\nنام: {name}\nتوضیحات: {description or 'ندارد'}"
+                f"\nقیمت: {price:,.0f}\nموجودی: {stock}\n" + "-" * 24
+            )
+        bot.send_message(message.chat.id, "\n".join(lines))
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در دریافت کالاها: {error}")
+    finally:
+        conn.close()
+
+
+@bot.message_handler(func=lambda message: message.text == "افزودن کالا")
+@admin_required
+def add_product_start(message):
+    msg = bot.send_message(message.chat.id, "نام کالا را وارد کنید:")
+    bot.register_next_step_handler(msg, add_product_name)
+
+
+def add_product_name(message):
+    name = (message.text or "").strip()
+    if not name:
+        msg = bot.send_message(message.chat.id, "نام کالا نمی‌تواند خالی باشد. دوباره وارد کنید:")
+        bot.register_next_step_handler(msg, add_product_name)
+        return
+    msg = bot.send_message(message.chat.id, "توضیحات کالا را وارد کنید (برای بدون توضیحات، - بفرستید):")
+    bot.register_next_step_handler(msg, add_product_description, name)
+
+
+def add_product_description(message, name):
+    description = (message.text or "").strip()
+    description = None if description == "-" else description
+    msg = bot.send_message(message.chat.id, "قیمت کالا را به عدد وارد کنید:")
+    bot.register_next_step_handler(msg, add_product_price, name, description)
+
+
+def add_product_price(message, name, description):
+    try:
+        price = float((message.text or "").replace(",", "").strip())
+        if price < 0:
+            raise ValueError
+    except ValueError:
+        msg = bot.send_message(message.chat.id, "قیمت معتبر نیست. یک عدد صفر یا بیشتر وارد کنید:")
+        bot.register_next_step_handler(msg, add_product_price, name, description)
+        return
+    msg = bot.send_message(message.chat.id, "تعداد موجودی کالا را وارد کنید:")
+    bot.register_next_step_handler(msg, add_product_stock, name, description, price)
+
+
+def add_product_stock(message, name, description, price):
+    try:
+        stock = int((message.text or "").strip())
+        if stock < 0:
+            raise ValueError
+    except ValueError:
+        msg = bot.send_message(message.chat.id, "موجودی باید عدد صحیح صفر یا بیشتر باشد:")
+        bot.register_next_step_handler(msg, add_product_stock, name, description, price)
+        return
+
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(message.chat.id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
     try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT id, full_name, phone, email, join_date 
-            FROM members 
-            WHERE is_active = TRUE 
-            ORDER BY full_name
-        """)
-        members = cur.fetchall()
-        
-        if not members:
-            bot.send_message(message.chat.id, "هیچ عضوی ثبت نشده است.")
-            return
-        
-        response = "لیست اعضای کتابخانه:\n\n"
-        for member in members:
-            join_date = member[4].strftime('%Y-%m-%d')
-            response += f"{member[1]}\n"
-            response += f"تلفن: {member[2] or 'ثبت نشده'}\n"
-            response += f"ایمیل: {member[3] or 'ثبت نشده'}\n"
-            response += f"تاریخ عضویت: {join_date}\n"
-            response += f"کد عضو: {member[0]}\n"
-            response += "-" * 30 + "\n"
-        
-        bot.send_message(message.chat.id, response, parse_mode='Markdown')
-        cur.close()
-    except Error as e:
-        bot.send_message(message.chat.id, f"خطا در دریافت اطلاعات: {e}")
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO products (name, description, price, stock)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (name, description, price, stock)
+                )
+                product_id = cur.fetchone()[0]
+        bot.send_message(message.chat.id, f"کالا با موفقیت ثبت شد.\nکد کالا: {product_id}", reply_markup=admin_menu())
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در ثبت کالا: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'اضافه کردن عضو')
-@login_required
-def add_member_command(message):
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "لطفاً نام کامل عضو جدید را وارد کنید:")
-    bot.register_next_step_handler(msg, process_member_name)
 
-def process_member_name(message):
-    chat_id = message.chat.id
-    full_name = message.text.strip()
-    
-    if not full_name or len(full_name) < 2:
-        bot.send_message(chat_id, "نام وارد شده معتبر نیست. لطفاً دوباره تلاش کنید.")
+@bot.message_handler(func=lambda message: message.text == "ثبت سفارش")
+def create_order_start(message):
+    user = get_user(message.from_user.id)
+    if not user:
+        bot.send_message(message.chat.id, "ابتدا با دستور /start حساب خود را بسازید.")
         return
-    
-    msg = bot.send_message(chat_id, "لطفاً شماره تلفن عضو را وارد کنید (اختیاری):")
-    bot.register_next_step_handler(msg, process_member_phone, full_name)
+    msg = bot.send_message(message.chat.id, "کد کالای موردنظر را وارد کنید:")
+    bot.register_next_step_handler(msg, create_order_product)
 
-def process_member_phone(message, full_name):
-    chat_id = message.chat.id
-    phone = message.text.strip() if message.text else None
-    
-    msg = bot.send_message(chat_id, "لطفاً ایمیل عضو را وارد کنید:")
-    bot.register_next_step_handler(msg, process_member_email, full_name, phone)
 
-def process_member_email(message, full_name, phone):
-    chat_id = message.chat.id
-    email = message.text.strip() if message.text else None
-    
-    msg = bot.send_message(chat_id, "لطفاً آدرس عضو را وارد کنید:")
-    bot.register_next_step_handler(msg, process_member_address, full_name, phone, email)
+def create_order_product(message):
+    try:
+        product_id = int((message.text or "").strip())
+        if product_id < 1:
+            raise ValueError
+    except ValueError:
+        msg = bot.send_message(message.chat.id, "کد کالا باید عدد مثبت باشد. دوباره وارد کنید:")
+        bot.register_next_step_handler(msg, create_order_product)
+        return
+    msg = bot.send_message(message.chat.id, "تعداد موردنظر را وارد کنید:")
+    bot.register_next_step_handler(msg, create_order_quantity, product_id)
 
-def process_member_address(message, full_name, phone, email):
-    chat_id = message.chat.id
-    address = message.text.strip() if message.text else None
-    
+
+def create_order_quantity(message, product_id):
+    try:
+        quantity = int((message.text or "").strip())
+        if quantity < 1:
+            raise ValueError
+    except ValueError:
+        msg = bot.send_message(message.chat.id, "تعداد باید عدد صحیح مثبت باشد. دوباره وارد کنید:")
+        bot.register_next_step_handler(msg, create_order_quantity, product_id)
+        return
+
+    user = get_user(message.from_user.id)
+    if not user:
+        bot.send_message(message.chat.id, "حساب کاربری پیدا نشد. دوباره /start را اجرا کنید.")
+        return
+
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(chat_id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
+
     try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO members (full_name, phone, email, address)
-            VALUES (%s, %s, %s, %s)
-            RETURNING id
-        """, (full_name, phone, email, address))
-        
-        member_id = cur.fetchone()[0]
-        conn.commit()
-        
-        bot.send_message(chat_id, f"عضو جدید با موفقیت ثبت شد!\nکد عضویت: {member_id}")
-        cur.close()
-    except Error as e:
-        bot.send_message(chat_id, f"خطا در ثبت عضو: {e}")
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT name, price, stock FROM products WHERE id = %s AND is_active = TRUE FOR UPDATE",
+                    (product_id,)
+                )
+                product = cur.fetchone()
+                if not product:
+                    bot.send_message(message.chat.id, "کالایی با این کد پیدا نشد.")
+                    return
+                if product[2] < quantity:
+                    bot.send_message(message.chat.id, f"موجودی کافی نیست. موجودی فعلی: {product[2]}")
+                    return
+
+                total = product[1] * quantity
+                cur.execute(
+                    "INSERT INTO orders (user_id, total_amount) VALUES (%s, %s) RETURNING id",
+                    (user[0], total)
+                )
+                order_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (order_id, product_id, quantity, product[1])
+                )
+                cur.execute(
+                    "UPDATE products SET stock = stock - %s WHERE id = %s",
+                    (quantity, product_id)
+                )
+        bot.send_message(
+            message.chat.id,
+            f"سفارش شما ثبت شد.\nشماره سفارش: {order_id}\nکالا: {product[0]}"
+            f"\nتعداد: {quantity}\nمبلغ کل: {total:,.0f}",
+            reply_markup=customer_menu()
+        )
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در ثبت سفارش: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'اضافه کردن کتاب')
-@login_required
-def add_book_command(message):
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "لطفاً عنوان کتاب را وارد کنید:")
-    bot.register_next_step_handler(msg, process_book_title)
 
-def process_book_title(message):
-    chat_id = message.chat.id
-    title = message.text.strip()
-    
-    if not title or len(title) < 2:
-        bot.send_message(chat_id, "عنوان وارد شده معتبر نیست.")
+@bot.message_handler(func=lambda message: message.text == "سفارش‌های من")
+def show_my_orders(message):
+    user = get_user(message.from_user.id)
+    if not user:
+        bot.send_message(message.chat.id, "ابتدا با دستور /start حساب خود را بسازید.")
         return
-    
-    msg = bot.send_message(chat_id, "لطفاً نام نویسنده را وارد کنید:")
-    bot.register_next_step_handler(msg, process_book_author, title)
-
-def process_book_author(message, title):
-    chat_id = message.chat.id
-    author = message.text.strip()
-    
-    if not author or len(author) < 2:
-        bot.send_message(chat_id, "نام نویسنده معتبر نیست.")
-        return
-    
-    msg = bot.send_message(chat_id, "لطفاً تعداد نسخه‌های کتاب را وارد کنید (پیش‌فرض: 1):")
-    bot.register_next_step_handler(msg, process_book_copies, title, author)
-
-def process_book_copies(message, title, author):
-    chat_id = message.chat.id
-    copies_text = message.text.strip()
-    
-    try:
-        copies = int(copies_text) if copies_text else 1
-        if copies < 1:
-            copies = 1
-    except:
-        copies = 1
-    
-    msg = bot.send_message(chat_id, "لطفاً سال انتشار کتاب را وارد کنید (اختیاری):")
-    bot.register_next_step_handler(msg, process_book_year, title, author, copies)
-
-def process_book_year(message, title, author, copies):
-    chat_id = message.chat.id
-    year_text = message.text.strip()
-    year = int(year_text) if year_text and year_text.isdigit() else None
-    
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(chat_id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
     try:
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT INTO books (title, author, total_copies, available_copies, publication_year)
-            VALUES (%s, %s, %s, %s, %s)
-            RETURNING id
-        """, (title, author, copies, copies, year))
-        
-        book_id = cur.fetchone()[0]
-        conn.commit()
-        
-        bot.send_message(chat_id, f"کتاب جدید با موفقیت ثبت شد!\nکد کتاب: {book_id}")
-        cur.close()
-    except Error as e:
-        bot.send_message(chat_id, f"خطا در ثبت کتاب: {e}")
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT o.id, o.order_date, o.status, o.total_amount,
+                       p.name, oi.quantity
+                FROM orders o
+                JOIN order_items oi ON oi.order_id = o.id
+                JOIN products p ON p.id = oi.product_id
+                WHERE o.user_id = %s
+                ORDER BY o.order_date DESC, o.id DESC
+                """,
+                (user[0],)
+            )
+            rows = cur.fetchall()
+        if not rows:
+            bot.send_message(message.chat.id, "هنوز سفارشی ثبت نکرده‌اید.")
+            return
+        lines = ["سفارش‌های شما:"]
+        for row in rows:
+            lines.append(
+                f"\nشماره سفارش: {row[0]}\nتاریخ: {row[1]:%Y-%m-%d %H:%M}"
+                f"\nوضعیت: {row[2]}\nمبلغ: {row[3]:,.0f}"
+                f"\nکالا: {row[4]}\nتعداد: {row[5]}\n" + "-" * 24
+            )
+        bot.send_message(message.chat.id, "\n".join(lines))
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در دریافت سفارش‌ها: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'امانت دادن کتاب')
-@login_required
-def borrow_book_command(message):
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "لطفاً کد کتاب را وارد کنید:")
-    bot.register_next_step_handler(msg, process_borrow_book_id)
 
-def process_borrow_book_id(message):
-    chat_id = message.chat.id
-    book_id = message.text.strip()
-    
-    if not book_id.isdigit():
-        bot.send_message(chat_id, "کد کتاب باید عدد باشد.")
-        return
-    
-    msg = bot.send_message(chat_id, "لطفاً کد عضو را وارد کنید:")
-    bot.register_next_step_handler(msg, process_borrow_member_id, int(book_id))
-
-def process_borrow_member_id(message, book_id):
-    chat_id = message.chat.id
-    member_id = message.text.strip()
-    
-    if not member_id.isdigit():
-        bot.send_message(chat_id, "کد عضو باید عدد باشد.")
-        return
-    
-    msg = bot.send_message(chat_id, "برای چند روز امانت داده شود؟ (پیش‌فرض: 14 روز)")
-    bot.register_next_step_handler(msg, process_borrow_days, book_id, int(member_id))
-
-def process_borrow_days(message, book_id, member_id):
-    chat_id = message.chat.id
-    days_text = message.text.strip()
-    
-    try:
-        days = int(days_text) if days_text else 14
-        if days < 1:
-            days = 14
-    except:
-        days = 14
-    
-    due_date = datetime.now() + timedelta(days=days)
-    
+@bot.message_handler(func=lambda message: message.text == "نمایش کاربران")
+@admin_required
+def show_users(message):
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(chat_id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
     try:
-        cur = conn.cursor()
-        
-        cur.execute("SELECT available_copies, title FROM books WHERE id = %s", (book_id,))
-        book_info = cur.fetchone()
-        
-        if not book_info:
-            bot.send_message(chat_id, "کتابی با این کد یافت نشد.")
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, full_name, phone, email FROM users WHERE is_active = TRUE ORDER BY id")
+            rows = cur.fetchall()
+        if not rows:
+            bot.send_message(message.chat.id, "کاربری ثبت نشده است.")
             return
-        
-        if book_info[0] < 1:
-            bot.send_message(chat_id, f"کتاب '{book_info[1]}' در حال حاضر موجود نیست.")
-            return
-        
-        cur.execute("SELECT full_name FROM members WHERE id = %s AND is_active = TRUE", (member_id,))
-        member_info = cur.fetchone()
-        
-        if not member_info:
-            bot.send_message(chat_id, "عضوی با این کد یافت نشد یا غیرفعال است.")
-            return
-        
-        cur.execute("""
-            INSERT INTO borrowings (book_id, member_id, due_date)
-            VALUES (%s, %s, %s)
-        """, (book_id, member_id, due_date))
-        
-        cur.execute("""
-            UPDATE books 
-            SET available_copies = available_copies - 1 
-            WHERE id = %s
-        """, (book_id,))
-        
-        conn.commit()
-        
-        due_date_str = due_date.strftime('%Y-%m-%d')
-        bot.send_message(chat_id, f"کتاب '{book_info[1]}' به '{member_info[0]}' امانت داده شد.\nموعد بازگشت: {due_date_str}")
-        cur.close()
-    except Error as e:
-        bot.send_message(chat_id, f"خطا در ثبت امانت: {e}")
+        lines = ["کاربران فروشگاه:"]
+        for row in rows:
+            lines.append(
+                f"\nشناسه: {row[0]}\nنام: {row[1]}\nتلفن: {row[2] or 'ثبت نشده'}"
+                f"\nایمیل: {row[3] or 'ثبت نشده'}\n" + "-" * 24
+            )
+        bot.send_message(message.chat.id, "\n".join(lines))
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در دریافت کاربران: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'پس گرفتن کتاب')
-@login_required
-def return_book_command(message):
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "لطفاً کد کتاب را وارد کنید:")
-    bot.register_next_step_handler(msg, process_return_book)
 
-def process_return_book(message):
-    chat_id = message.chat.id
-    book_id = message.text.strip()
-    
-    if not book_id.isdigit():
-        bot.send_message(chat_id, "کد کتاب باید عدد باشد.")
-        return
-    
+@bot.message_handler(func=lambda message: message.text == "نمایش سفارش‌ها")
+@admin_required
+def show_all_orders(message):
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(chat_id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
     try:
-        cur = conn.cursor()
-        
-        cur.execute("""
-            SELECT b.id, bk.title, m.full_name 
-            FROM borrowings b
-            JOIN books bk ON b.book_id = bk.id
-            JOIN members m ON b.member_id = m.id
-            WHERE b.book_id = %s AND b.is_returned = FALSE
-            ORDER BY b.borrow_date DESC LIMIT 1
-        """, (int(book_id),))
-        
-        borrowing = cur.fetchone()
-        
-        if not borrowing:
-            bot.send_message(chat_id, "هیچ امانت فعالی برای این کتاب یافت نشد.")
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT o.id, u.full_name, o.order_date, o.status, o.total_amount,
+                       p.name, oi.quantity
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                JOIN order_items oi ON oi.order_id = o.id
+                JOIN products p ON p.id = oi.product_id
+                ORDER BY o.order_date DESC, o.id DESC
+                """
+            )
+            rows = cur.fetchall()
+        if not rows:
+            bot.send_message(message.chat.id, "سفارشی ثبت نشده است.")
             return
-        
-        cur.execute("""
-            UPDATE borrowings 
-            SET is_returned = TRUE, return_date = CURRENT_TIMESTAMP 
-            WHERE id = %s
-        """, (borrowing[0],))
-        
-        cur.execute("""
-            UPDATE books 
-            SET available_copies = available_copies + 1 
-            WHERE id = %s
-        """, (int(book_id),))
-        
-        conn.commit()
-        
-        bot.send_message(chat_id, f"کتاب '{borrowing[1]}' از '{borrowing[2]}' پس گرفته شد.")
-        cur.close()
-    except Error as e:
-        bot.send_message(chat_id, f"خطا در پس گرفتن کتاب: {e}")
+        lines = ["همه سفارش‌ها:"]
+        for row in rows:
+            lines.append(
+                f"\nشماره سفارش: {row[0]}\nکاربر: {row[1]}\nتاریخ: {row[2]:%Y-%m-%d %H:%M}"
+                f"\nوضعیت: {row[3]}\nمبلغ: {row[4]:,.0f}\nکالا: {row[5]}"
+                f"\nتعداد: {row[6]}\n" + "-" * 24
+            )
+        bot.send_message(message.chat.id, "\n".join(lines))
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در دریافت سفارش‌ها: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'جستجوی کتاب')
-@login_required
-def search_book_menu(message):
-    bot.send_message(message.chat.id, "لطفاً نوع جستجو را انتخاب کنید:", 
-                     reply_markup=search_menu())
 
-@bot.message_handler(func=lambda message: message.text == 'جستجو با عنوان')
-@login_required
-def search_by_title_command(message):
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "لطفاً بخشی از عنوان کتاب را وارد کنید:")
-    bot.register_next_step_handler(msg, search_by_title)
+@bot.message_handler(func=lambda message: message.text == "تغییر وضعیت سفارش")
+@admin_required
+def update_order_start(message):
+    msg = bot.send_message(
+        message.chat.id,
+        "شناسه سفارش و وضعیت جدید را با | جدا کنید.\n"
+        "وضعیت‌های مجاز: ثبت شده، در حال پردازش، ارسال شده، تحویل شده، لغو شده\n"
+        "نمونه: 12|ارسال شده"
+    )
+    bot.register_next_step_handler(msg, update_order_status)
 
-def search_by_title(message):
-    chat_id = message.chat.id
-    keyword = f"%{message.text.strip()}%"
-    
+
+def update_order_status(message):
+    parts = (message.text or "").split("|", 1)
+    allowed = {"ثبت شده", "در حال پردازش", "ارسال شده", "تحویل شده", "لغو شده"}
+    if len(parts) != 2 or not parts[0].strip().isdigit() or parts[1].strip() not in allowed:
+        bot.send_message(message.chat.id, "فرمت یا وضعیت واردشده معتبر نیست.", reply_markup=admin_menu())
+        return
+
+    order_id = int(parts[0].strip())
+    status = parts[1].strip()
     conn = get_db_connection()
     if conn is None:
-        bot.send_message(chat_id, "خطا در اتصال به پایگاه داده.")
+        bot.send_message(message.chat.id, "اتصال به پایگاه داده برقرار نشد.")
         return
-    
     try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT id, title, author, available_copies 
-            FROM books 
-            WHERE title ILIKE %s 
-            ORDER BY title
-        """, (keyword,))
-        
-        books = cur.fetchall()
-        
-        if not books:
-            bot.send_message(chat_id, "کتابی با این عنوان یافت نشد.")
-            return
-        
-        response = f"نتایج جستجو برای '{message.text.strip()}':\n\n"
-        for book in books:
-            status = "موجود" if book[3] > 0 else "امانت"
-            response += f"{book[1]}\n"
-            response += f"نویسنده: {book[2]}\n"
-            response += f"وضعیت: {status}\n"
-            response += f"کد کتاب: {book[0]}\n"
-            response += "-" * 30 + "\n"
-        
-        bot.send_message(chat_id, response, parse_mode='Markdown')
-        cur.close()
-    except Error as e:
-        bot.send_message(chat_id, f"خطا در جستجو: {e}")
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE orders SET status = %s WHERE id = %s RETURNING id",
+                    (status, order_id)
+                )
+                updated = cur.fetchone()
+        if updated:
+            bot.send_message(message.chat.id, "وضعیت سفارش به‌روزرسانی شد.", reply_markup=admin_menu())
+        else:
+            bot.send_message(message.chat.id, "سفارشی با این شناسه پیدا نشد.", reply_markup=admin_menu())
+    except Error as error:
+        bot.send_message(message.chat.id, f"خطا در تغییر وضعیت: {error}")
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'جستجو با نویسنده')
-@login_required
-def search_by_author_command(message):
-    chat_id = message.chat.id
-    msg = bot.send_message(chat_id, "لطفاً نام نویسنده را وارد کنید:")
-    bot.register_next_step_handler(msg, search_by_author)
 
-def search_by_author(message):
-    chat_id = message.chat.id
-    keyword = f"%{message.text.strip()}%"
-    
-    conn = get_db_connection()
-    if conn is None:
-        bot.send_message(chat_id, "خطا در اتصال به پایگاه داده.")
-        return
-    
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT id, title, author, available_copies 
-            FROM books 
-            WHERE author ILIKE %s 
-            ORDER BY title
-        """, (keyword,))
-        
-        books = cur.fetchall()
-        
-        if not books:
-            bot.send_message(chat_id, "کتابی از این نویسنده یافت نشد.")
-            return
-        
-        response = f"نتایج جستجو برای نویسنده '{message.text.strip()}':\n\n"
-        for book in books:
-            status = "موجود" if book[3] > 0 else "امانت"
-            response += f"{book[1]}\n"
-            response += f"نویسنده: {book[2]}\n"
-            response += f"وضعیت: {status}\n"
-            response += f"کد کتاب: {book[0]}\n"
-            response += "-" * 30 + "\n"
-        
-        bot.send_message(chat_id, response, parse_mode='Markdown')
-        cur.close()
-    except Error as e:
-        bot.send_message(chat_id, f"خطا در جستجو: {e}")
-    finally:
-        if conn:
-            conn.close()
+@bot.message_handler(commands=["menu"])
+def menu(message):
+    if is_admin(message.chat.id):
+        bot.send_message(message.chat.id, "منوی مدیریت:", reply_markup=admin_menu())
+    elif get_user(message.from_user.id):
+        bot.send_message(message.chat.id, "منوی فروشگاه:", reply_markup=customer_menu())
+    else:
+        start(message)
 
-@bot.message_handler(func=lambda message: message.text == 'وضعیت کتاب‌های امانت‌رفته')
-@login_required
-def show_borrowed_books(message):
-    conn = get_db_connection()
-    if conn is None:
-        bot.send_message(message.chat.id, "خطا در اتصال به پایگاه داده.")
-        return
-    
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT 
-                b.title,
-                bk.author,
-                m.full_name,
-                br.borrow_date,
-                br.due_date,
-                CASE 
-                    WHEN br.due_date < CURRENT_DATE THEN 'معوقه'
-                    ELSE 'در امانت'
-                END as status
-            FROM borrowings br
-            JOIN books b ON br.book_id = b.id
-            JOIN members m ON br.member_id = m.id
-            JOIN books bk ON br.book_id = bk.id
-            WHERE br.is_returned = FALSE
-            ORDER BY br.due_date
-        """)
-        
-        borrowed = cur.fetchall()
-        
-        if not borrowed:
-            bot.send_message(message.chat.id, "هیچ کتابی در حال حاضر امانت نیست.")
-            return
-        
-        response = "کتاب‌های در حال امانت:\n\n"
-        for item in borrowed:
-            borrow_date = item[3].strftime('%Y-%m-%d')
-            due_date = item[4].strftime('%Y-%m-%d')
-            response += f"{item[0]}\n"
-            response += f"نویسنده: {item[1]}\n"
-            response += f"امانت گیرنده: {item[2]}\n"
-            response += f"تاریخ امانت: {borrow_date}\n"
-            response += f"موعد بازگشت: {due_date}\n"
-            response += f"وضعیت: {item[5]}\n"
-            response += "-" * 30 + "\n"
-        
-        bot.send_message(message.chat.id, response, parse_mode='Markdown')
-        cur.close()
-    except Error as e:
-        bot.send_message(message.chat.id, f"خطا در دریافت اطلاعات: {e}")
-    finally:
-        if conn:
-            conn.close()
 
-@bot.message_handler(func=lambda message: message.text == 'بازگشت به منوی اصلی')
-@login_required
-def back_to_main_menu(message):
-    send_welcome(message)
+@bot.message_handler(func=lambda message: True)
+def unknown_message(message):
+    bot.send_message(message.chat.id, "از گزینه‌های منو استفاده کنید یا دستور /start را بفرستید.")
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     create_tables()
-    print("Running .....")
-
-    bot.polling(none_stop=True)
+    print("Store bot is running...")
+    bot.infinity_polling(skip_pending=True)
